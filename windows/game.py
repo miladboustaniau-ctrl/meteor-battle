@@ -2,196 +2,222 @@ import pygame, socket, math, random, time
 import arabic_reshaper
 from bidi.algorithm import get_display
 
-W, H, PORT, GOAL = 1280, 720, 5005, 15
-COLORS = ["#ff4d6d", "#4dd2ff", "#ffd23f", "#7cff6b"]
+W, H, PORT = 1280, 720, 5005
+HOR, GROUND, CAM, FAR = 250, 640, 7.0, 70.0
+COLORS = [(255, 77, 109), (60, 190, 255), (255, 200, 50), (100, 230, 110)]
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.bind(("0.0.0.0", PORT))
 sock.setblocking(False)
-
 pygame.init()
 screen = pygame.display.set_mode((W, H), pygame.SCALED | pygame.FULLSCREEN, vsync=1)
 clock = pygame.time.Clock()
-players, bullets, rocks, sparks, winner = {}, [], [], [], None
-shake = 0
 F = pygame.font.SysFont("tahoma", 22, bold=True)
-BIG = pygame.font.SysFont("tahoma", 56, bold=True)
-stars = [[random.randrange(W), random.randrange(H), random.choice((1, 1, 2, 3))] for _ in range(220)]
-cache = {}
+BIG = pygame.font.SysFont("tahoma", 34, bold=True)
+players = {}
 
-def glow(color, r):
-    if (color, r) not in cache:
-        g = pygame.Surface((r*2, r*2))
-        col = pygame.Color(color)
-        for i in range(r, 0, -2):
-            k = (1 - i/r)**2
-            pygame.draw.circle(g, (int(col.r*k), int(col.g*k), int(col.b*k)), (r, r), i)
-        cache[(color, r)] = g
-    return cache[(color, r)]
+def text(surf, msg, font, pos, color=(255, 255, 255)):
+    msg = get_display(arabic_reshaper.reshape(msg))
+    for off, col in ((2, (0, 0, 0)), (0, color)):
+        img = font.render(msg, True, col)
+        surf.blit(img, img.get_rect(center=(pos[0]+off, pos[1]+off)))
 
-def light(color, x, y, r):
-    screen.blit(glow(color, r), (x-r, y-r), special_flags=pygame.BLEND_ADD)
+class Player:
+    def __init__(self, color):
+        self.color, self.last = color, None
+        self.seen = time.time()
+        self.reset()
 
-def burst(x, y, color, n=30):
-    global shake
-    shake = min(18, shake + n//4)
-    for _ in range(n):
-        a, v = random.uniform(0, 6.28), random.uniform(1, 9)
-        sparks.append([x, y, math.cos(a)*v, math.sin(a)*v, random.randint(20, 45), color])
+    def reset(self):
+        self.lane, self.x, self.y, self.vy = 0, 0.0, 0.0, 0.0
+        self.hp, self.score, self.dist, self.safe = 3, 0, 0.0, 0.0
+        self.objs, self.shots, self.next, self.cool = [], [], 1.0, 0.0
 
-def text(msg, font, color, pos):
-    img = font.render(get_display(arabic_reshaper.reshape(msg)), True, color)
-    screen.blit(img, img.get_rect(center=pos))
+    def press(self, left, right, jump, fire):
+        if self.hp <= 0:
+            if jump:
+                self.reset()
+            return
+        self.lane = max(-1, min(1, self.lane + right - left))
+        if jump and self.y == 0:
+            self.vy = 9.0
+        if fire and time.time() > self.cool:
+            self.cool = time.time() + 0.3
+            self.shots.append([self.lane, 0.5])
 
-bg = pygame.Surface((W, H))
-bg.fill((6, 8, 24))
-for _ in range(14):
-    bg.blit(glow(random.choice(("#241047", "#0a2a50", "#3a0d35")), 300),
-            (random.randrange(-200, W-200), random.randrange(-200, H-200)), special_flags=pygame.BLEND_ADD)
+    def hurt(self):
+        if time.time() > self.safe:
+            self.hp -= 1
+            self.safe = time.time() + 1.5
 
-def spawn(p):
-    p.update(x=random.randrange(80, W-80), y=random.randrange(80, H-80),
-             vx=0, vy=0, hp=3, safe=time.time()+2)
+    def update(self, dt):
+        if self.hp <= 0:
+            return
+        speed = min(34, 16 + self.dist/120)
+        self.dist += speed*dt
+        self.x += (self.lane - self.x)*min(1, dt*14)
+        self.vy -= 26*dt
+        self.y = max(0, self.y + self.vy*dt)
+        if self.y == 0:
+            self.vy = 0
+        self.next -= dt
+        if self.next <= 0:
+            self.next = max(0.55, 1.1 - self.dist/3000)
+            kind = random.choices(["barrier", "train", "coin", "enemy"], [3, 2, 3, 2])[0]
+            self.objs.append([kind, random.choice((-1, 0, 1)), FAR])
+        for s in self.shots[:]:
+            s[1] += 60*dt
+            for o in self.objs:
+                if o[0] == "enemy" and o[1] == s[0] and abs(o[2]-s[1]) < 2.5:
+                    self.objs.remove(o)
+                    self.shots.remove(s)
+                    self.score += 50
+                    break
+            else:
+                if s[1] > FAR:
+                    self.shots.remove(s)
+        for o in self.objs[:]:
+            kind, lane, old = o
+            o[2] -= (speed + (8 if kind == "enemy" else 0))*dt
+            if old > 0 >= o[2] - 0.5 and abs(lane - self.x) < 0.5:
+                if kind == "coin":
+                    self.score += 10
+                    self.objs.remove(o)
+                    continue
+                if not (kind == "barrier" and self.y > 0.9):
+                    self.hurt()
+                    self.objs.remove(o)
+                    continue
+            if o[2] < -5:
+                self.objs.remove(o)
+
+def draw(p, v):
+    w = v.get_width()
+    lw = min(w*0.29, 210)
+
+    def pt(x, y, z):
+        s = CAM/(CAM + max(z, -4))
+        return (w/2 + x*lw*s, HOR + (GROUND - HOR - y*110)*s)
+
+    def quad(col, *pts):
+        pygame.draw.polygon(v, col, [pt(*q) for q in pts])
+
+    def box(x, z, wide, high, deep, col, base=0):
+        a, b, top = x-wide/2, x+wide/2, base+high
+        side = a if x > 0 else b
+        dark = [c*0.6 for c in col]
+        quad(dark, (side, base, z), (side, top, z), (side, top, z+deep), (side, base, z+deep))
+        quad([min(255, c*1.25) for c in col], (a, top, z), (b, top, z), (b, top, z+deep), (a, top, z+deep))
+        quad(col, (a, base, z), (b, base, z), (b, top, z), (a, top, z))
+
+    for i in range(10):
+        v.fill((60+i*18, 140+i*10, 235), (0, i*HOR//10, w, HOR//10+1))
+    pygame.draw.circle(v, (255, 240, 170), (w*0.8, 110), 34)
+    v.fill((95, 170, 90), (0, HOR, w, H-HOR))
+    quad((125, 108, 96), (-1.6, 0, -4), (1.6, 0, -4), (1.6, 0, FAR), (-1.6, 0, FAR))
+    off = p.dist % 3
+    for i in range(22, -1, -1):
+        z = i*3 - off
+        for lane in (-1, 0, 1):
+            quad((85, 62, 48), (lane-0.4, 0, z), (lane+0.4, 0, z), (lane+0.4, 0, z+1), (lane-0.4, 0, z+1))
+    for lane in (-1, 0, 1):
+        for r in (-0.28, 0.28):
+            pygame.draw.line(v, (210, 215, 225), pt(lane+r, 0, -3), pt(lane+r, 0, FAR), 3)
+    off = p.dist % 12
+    for i in range(6, -1, -1):
+        z, n = i*12 - off, i + int(p.dist//12)
+        for side in (-3.0, 3.0):
+            col = ((230, 130, 100), (240, 200, 110), (150, 140, 220), (110, 190, 200))[(n + int(side)) % 4]
+            box(side, z, 1.8, 2.2 + (n*7 % 4)*0.6, 8, col)
+    for kind, lane, z in sorted(p.objs, key=lambda o: -o[2]):
+        if z < -3:
+            continue
+        s = CAM/(CAM + z)
+        if kind == "train":
+            box(lane, z, 0.85, 2.0, 4, (200, 60, 70))
+            box(lane, z-0.05, 0.6, 0.6, 0.01, (170, 225, 255), 1.1)
+        elif kind == "barrier":
+            box(lane-0.35, z, 0.1, 0.5, 0.2, (90, 90, 100))
+            box(lane+0.35, z, 0.1, 0.5, 0.2, (90, 90, 100))
+            box(lane, z, 0.85, 0.3, 0.2, (255, 170, 30), 0.45)
+        elif kind == "coin":
+            c = pt(lane, 0.6, z)
+            rw = 22*s*(0.3 + 0.7*abs(math.sin(time.time()*5 + z*0.2)))
+            pygame.draw.ellipse(v, (255, 210, 30), (c[0]-rw, c[1]-22*s, rw*2, 44*s))
+        else:
+            c = pt(lane, 0.9 + math.sin(time.time()*6)*0.15, z)
+            pygame.draw.circle(v, (110, 40, 160), c, 60*s)
+            for d in (-22, 22):
+                pygame.draw.circle(v, (255, 255, 255), (c[0]+d*s, c[1]-10*s), 15*s)
+                pygame.draw.circle(v, (220, 0, 0), (c[0]+d*s, c[1]-8*s), 7*s)
+                pygame.draw.polygon(v, (80, 20, 120), [(c[0]+d*s, c[1]-48*s), (c[0]+d*2.6*s, c[1]-90*s), (c[0]+d*2*s, c[1]-30*s)])
+    for lane, z in p.shots:
+        c = pt(lane, 0.8, z)
+        s = CAM/(CAM + z)
+        pygame.draw.circle(v, p.color, c, 18*s + 2)
+        pygame.draw.circle(v, (255, 255, 255), c, 9*s + 1)
+    gx, gy = pt(p.x, 0, 0)
+    pygame.draw.ellipse(v, (60, 50, 45), (gx-38, gy-10, 76, 20))
+    if time.time() > p.safe or int(time.time()*10) % 2:
+        x, y = pt(p.x, p.y, 0)
+        run = math.sin(p.dist*1.6)*16 if p.y == 0 else 14
+        for side, k in ((-1, run), (1, -run)):
+            pygame.draw.line(v, (40, 50, 90), (x+side*12, y-50), (x+side*18, y-8-max(0, k)), 15)
+            pygame.draw.line(v, (240, 190, 150), (x+side*22, y-92), (x+side*40, y-60+k), 11)
+        pygame.draw.rect(v, p.color, (x-26, y-104, 52, 60), border_radius=16)
+        pygame.draw.rect(v, [c*0.6 for c in p.color], (x-16, y-94, 32, 36), border_radius=10)
+        pygame.draw.circle(v, (240, 190, 150), (x, y-124), 21)
+        pygame.draw.circle(v, (50, 30, 25), (x, y-129), 20)
+        pygame.draw.rect(v, p.color, (x-22, y-148, 44, 14), border_radius=7)
+    pygame.draw.rect(v, p.color, (0, 0, w, H), 5)
+    text(v, f"امتیاز {p.score + int(p.dist)}", F, (w/2, 34))
+    for i in range(p.hp):
+        pygame.draw.circle(v, p.color, (w/2 - 30 + i*30, 68), 10)
+    if p.hp <= 0:
+        text(v, "باختی!", BIG, (w/2, H/2 - 25))
+        text(v, "پرش = شروع دوباره", F, (w/2, H/2 + 25))
 
 def network():
     while True:
         try:
             data, addr = sock.recvfrom(64)
+            counts = [int(n) for n in data.decode().split(",")]
         except BlockingIOError:
             return
-        except OSError:
+        except (OSError, ValueError):
             continue
-        try:
-            jx, jy, fire = map(float, data.decode().split(","))
-        except ValueError:
+        if len(counts) != 4:
             continue
-        ip = addr[0]
-        if ip not in players:
+        p = players.get(addr[0])
+        if not p:
             if len(players) >= 4:
                 continue
-            p = {"color": COLORS[len(players)], "score": 0, "a": 0, "cool": 0}
-            spawn(p)
-            players[ip] = p
-        players[ip].update(jx=max(-1, min(1, jx)), jy=max(-1, min(1, jy)),
-                           fire=fire > 0, seen=time.time())
-
-def hit(p, owner):
-    if time.time() < p["safe"]:
-        return
-    p["hp"] -= 1
-    p["safe"] = time.time() + 0.5
-    burst(p["x"], p["y"], p["color"], 15)
-    if p["hp"] <= 0:
-        if owner:
-            owner["score"] += 3
-        burst(p["x"], p["y"], p["color"], 70)
-        spawn(p)
-
-def update():
-    global winner
-    now = time.time()
-    if len(rocks) < 6 and random.random() < 0.03:
-        rocks.append([random.choice([-40, W+40]), random.randrange(H),
-                      random.uniform(-4, 4), random.uniform(-3, 3), random.randint(20, 45)])
-    for r in rocks:
-        r[0] = (r[0] + r[2] + 50) % (W+100) - 50
-        r[1] = (r[1] + r[3] + 50) % (H+100) - 50
-    for p in players.values():
-        jx, jy = (p["jx"], p["jy"]) if now - p["seen"] < 0.5 else (0, 0)
-        p["vx"] = p["vx"]*0.92 + jx*0.9
-        p["vy"] = p["vy"]*0.92 + jy*0.9
-        p["x"] = (p["x"] + p["vx"]) % W
-        p["y"] = (p["y"] + p["vy"]) % H
-        if math.hypot(jx, jy) > 0.2:
-            p["a"] = math.atan2(jy, jx)
-        if p["fire"] and now > p["cool"] and now - p["seen"] < 0.5:
-            p["cool"] = now + 0.25
-            bullets.append([p["x"], p["y"], math.cos(p["a"])*17, math.sin(p["a"])*17, p, 45])
-        for r in rocks:
-            if math.hypot(p["x"]-r[0], p["y"]-r[1]) < r[4] + 14:
-                hit(p, None)
-    for b in bullets[:]:
-        b[0] += b[2]; b[1] += b[3]; b[5] -= 1
-        dead = b[5] <= 0
-        for r in rocks[:]:
-            if not dead and math.hypot(b[0]-r[0], b[1]-r[1]) < r[4]:
-                burst(r[0], r[1], "#ffaa55"); rocks.remove(r); b[4]["score"] += 1; dead = True
-        for p in players.values():
-            if not dead and p is not b[4] and math.hypot(b[0]-p["x"], b[1]-p["y"]) < 20:
-                hit(p, b[4]); dead = True
-        if dead:
-            bullets.remove(b)
-    for i, p in enumerate(players.values()):
-        if p["score"] >= GOAL:
-            winner = (i+1, p["color"], now + 6)
-
-def draw():
-    global shake
-    t = time.time()
-    screen.blit(bg, (0, 0))
-    for st in stars:
-        st[0] = (st[0] - st[2]*0.4) % W
-        pygame.draw.circle(screen, (70*st[2],)*3, (st[0], st[1]), st[2]*0.7)
-    for r in rocks:
-        light("#552200", r[0], r[1], r[4]*2)
-        pts = [(r[0]+math.cos(t*r[2]*0.3+i*0.7)*r[4]*(1 if i % 3 else 0.78),
-                r[1]+math.sin(t*r[2]*0.3+i*0.7)*r[4]*(1 if i % 3 else 0.78)) for i in range(9)]
-        pygame.draw.polygon(screen, (74, 52, 48), pts)
-        pygame.draw.polygon(screen, (255, 150, 80), pts, 3)
-    for k in sparks[:]:
-        k[0] += k[2]; k[1] += k[3]; k[2] *= 0.95; k[3] *= 0.95; k[4] -= 1
-        if k[4] <= 0:
-            sparks.remove(k)
-            continue
-        light(k[5], k[0], k[1], 6 + k[4]//6)
-    for q in bullets:
-        light(q[4]["color"], q[0], q[1], 22)
-        pygame.draw.line(screen, "white", (q[0], q[1]), (q[0]-q[2], q[1]-q[3]), 4)
-    for i, p in enumerate(players.values()):
-        ca, sa = math.cos(p["a"]), math.sin(p["a"])
-        light(p["color"], p["x"], p["y"], 55)
-        if math.hypot(p["vx"], p["vy"]) > 2:
-            sparks.append([p["x"]-ca*20, p["y"]-sa*20, -ca*3+random.uniform(-1, 1),
-                           -sa*3+random.uniform(-1, 1), 15, "#ff8833"])
-        pts = [(p["x"]+math.cos(p["a"]+da)*d, p["y"]+math.sin(p["a"]+da)*d)
-               for da, d in ((0, 30), (2.4, 24), (3.14, 10), (-2.4, 24))]
-        pygame.draw.polygon(screen, p["color"], pts)
-        pygame.draw.polygon(screen, "white", pts, 2)
-        if t < p["safe"]:
-            pygame.draw.circle(screen, p["color"], (p["x"], p["y"]), 36, 2)
-        x = 165 + i*315
-        pygame.draw.rect(screen, (18, 22, 50), (x-145, 14, 290, 52), border_radius=26)
-        pygame.draw.rect(screen, p["color"], (x-145, 14, 290, 52), 2, border_radius=26)
-        text(f"امتیاز {p['score']}", F, "white", (x+30, 40))
-        for h in range(p["hp"]):
-            pygame.draw.circle(screen, p["color"], (x-120+h*22, 40), 8)
-    if not players:
-        light("#3355ff", W//2, H//2 - 60, 260)
-        text("نبرد شهاب‌ها", BIG, "white", (W//2, H//2 - 60))
-        text("گوشی را به هات‌اسپات وصل کنید و دسته را باز کنید", F, "#b8c4ff", (W//2, H//2 + 30))
-        text("192.168.137.1", F, "#4dd2ff", (W//2, H//2 + 75))
-    if winner:
-        light(winner[1], W//2, H//2, 320)
-        text(f"بازیکن {winner[0]} برنده شد!", BIG, "white", (W//2, H//2))
-    if shake:
-        screen.scroll(random.randint(-shake, shake), random.randint(-shake, shake))
-        shake -= 1
-    pygame.display.flip()
+            used = [q.color for q in players.values()]
+            p = players[addr[0]] = Player(next(c for c in COLORS if c not in used))
+        p.seen = time.time()
+        if p.last:
+            new = [1 if a > b else 0 for a, b in zip(counts, p.last)]
+            if any(new):
+                p.press(*new)
+        p.last = counts
 
 running = True
 while running:
+    dt = min(clock.tick(60)/1000, 0.05)
     for e in pygame.event.get():
         if e.type == pygame.QUIT or (e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE):
             running = False
     network()
-    if winner and time.time() > winner[2]:
-        winner = None
-        bullets.clear(); rocks.clear()
-        for p in players.values():
-            p["score"] = 0
-            spawn(p)
-    if not winner:
-        update()
-    draw()
-    clock.tick(60)
+    for ip in [ip for ip, p in players.items() if time.time() - p.seen > 5]:
+        del players[ip]
+    screen.fill((20, 24, 55))
+    for i, p in enumerate(players.values()):
+        p.update(dt)
+        width = W//len(players)
+        draw(p, screen.subsurface((i*width, 0, width, H)))
+    if not players:
+        text(screen, "دونده‌ی قهرمان", BIG, (W/2, H/2 - 50))
+        text(screen, "گوشی را به هات‌اسپات وصل کنید و دسته را باز کنید", F, (W/2, H/2 + 10))
+        text(screen, "192.168.137.1", F, (W/2, H/2 + 55))
+    pygame.display.flip()
 pygame.quit()
