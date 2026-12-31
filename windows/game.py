@@ -1,181 +1,248 @@
-import pygame, socket, math, random, time
+import pygame, moderngl, socket, math, random, time, sys
+from array import array
 import arabic_reshaper
 from bidi.algorithm import get_display
 
-W, H, PORT = 1280, 720, 5005
-HOR, GROUND, CAM, FAR = 250, 640, 7.0, 70.0
-COLORS = [(255, 77, 109), (60, 190, 255), (255, 200, 50), (100, 230, 110)]
-
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.bind(("0.0.0.0", PORT))
+sock.bind(("0.0.0.0", 5005))
 sock.setblocking(False)
+if sys.platform == "win32":
+    import ctypes
+    ctypes.windll.user32.SetProcessDPIAware()
+pygame.mixer.pre_init(44100, -16, 1, 256, allowedchanges=0)
 pygame.init()
-screen = pygame.display.set_mode((W, H), pygame.SCALED | pygame.FULLSCREEN, vsync=1)
+pygame.display.set_mode((0, 0), pygame.OPENGL | pygame.DOUBLEBUF | pygame.FULLSCREEN, vsync=1)
+W, H = pygame.display.get_surface().get_size()
+ctx = moderngl.create_context()
 clock = pygame.time.Clock()
-F = pygame.font.SysFont("tahoma", 22, bold=True)
-BIG = pygame.font.SysFont("tahoma", 34, bold=True)
-players = {}
 
-def text(surf, msg, font, pos, color=(255, 255, 255)):
-    msg = get_display(arabic_reshaper.reshape(msg))
-    for off, col in ((2, (0, 0, 0)), (0, color)):
-        img = font.render(msg, True, col)
-        surf.blit(img, img.get_rect(center=(pos[0]+off, pos[1]+off)))
+prog = ctx.program(vertex_shader="""
+#version 330
+in vec3 in_pos; in vec3 in_n;
+uniform vec3 off, size, cam; uniform float aspect, spin;
+out float light, dist;
+void main(){
+  mat3 r = mat3(cos(spin),0,-sin(spin), 0,1,0, sin(spin),0,cos(spin));
+  vec3 v = r*(in_pos*size) + off - cam;
+  float c = 0.940, s = 0.342;
+  float y = v.y*c + v.z*s, z = -v.y*s + v.z*c;
+  float f = min(1.8, 2.6*aspect);
+  gl_Position = vec4(v.x*f/aspect, y*f, 1.008*z - 1.004, z);
+  light = 0.45 + 0.55*max(dot(r*in_n, normalize(vec3(0.4,0.8,-0.5))), 0.0);
+  dist = z;
+}""", fragment_shader="""
+#version 330
+in float light, dist; uniform vec3 color; uniform float glow; out vec4 o;
+void main(){
+  vec3 c = color*mix(light, 1.25, glow);
+  o = vec4(mix(c, vec3(0.09,0.04,0.22), smoothstep(25.0, 85.0, dist)*(1.0-glow*0.6)), 1.0);
+}""")
+hud = ctx.program(vertex_shader="""
+#version 330
+in vec2 p; uniform vec4 rect; out vec2 uv;
+void main(){ uv = p; gl_Position = vec4(rect.xy + p*rect.zw, 0.0, 1.0); }""",
+fragment_shader="""
+#version 330
+in vec2 uv; uniform sampler2D t; out vec4 o;
+void main(){ o = texture(t, uv); }""")
+
+def mesh(data):
+    return ctx.vertex_array(prog, [(ctx.buffer(array("f", data).tobytes()), "3f 3f", "in_pos", "in_n")])
+
+cube = []
+for axis in range(3):
+    for s in (-1, 1):
+        for a, b in ((-1, -1), (1, -1), (1, 1), (-1, -1), (1, 1), (-1, 1)):
+            v, n = [0, 0, 0], [0, 0, 0]
+            v[axis], v[(axis+1) % 3], v[(axis+2) % 3], n[axis] = s*0.5, a*0.5, b*0.5, s
+            cube += v + n
+CUBE = mesh(cube)
+ball = []
+def sp(i, j):
+    a, b = math.pi*i/10 - math.pi/2, math.pi*j/8
+    n = [math.cos(a)*math.cos(b), math.sin(a), math.cos(a)*math.sin(b)]
+    return [c*0.5 for c in n] + n
+for i in range(10):
+    for j in range(16):
+        for q in ((i, j), (i+1, j), (i+1, j+1), (i, j), (i+1, j+1), (i, j+1)):
+            ball += sp(*q)
+BALL = mesh(ball)
+QUAD = ctx.vertex_array(hud, [(ctx.buffer(array("f", [0,0, 1,0, 0,1, 1,1]).tobytes()), "2f", "p")])
+
+def draw(m, x, y, z, sx, sy, sz, color, glow=0.0, spin=0.0):
+    prog["off"].value = (x, y, z)
+    prog["size"].value = (sx, sy, sz)
+    prog["color"].value = color
+    prog["glow"].value = glow
+    prog["spin"].value = spin
+    m.render(moderngl.TRIANGLES)
+
+font = pygame.font.SysFont("tahoma", max(22, H//28), bold=True)
+texts = {}
+
+def text(msg, cx, y):
+    if msg not in texts:
+        if len(texts) > 300:
+            for t in texts.values():
+                t.release()
+            texts.clear()
+        img = font.render(get_display(arabic_reshaper.reshape(msg)), True, (255, 255, 255))
+        texts[msg] = ctx.texture(img.get_size(), 4, pygame.image.tobytes(img.convert_alpha(), "RGBA", True))
+    t = texts[msg]
+    ctx.viewport, ctx.scissor = (0, 0, W, H), None
+    ctx.disable(moderngl.DEPTH_TEST)
+    ctx.enable(moderngl.BLEND)
+    hud["rect"].value = ((cx - t.width/2)/W*2 - 1, 1 - (y + t.height)/H*2, t.width/W*2, t.height/H*2)
+    t.use()
+    QUAD.render(moderngl.TRIANGLE_STRIP)
+
+def tone(f1, f2, sec, vol=0.3):
+    n, ph, out = int(44100*sec), 0.0, array("h")
+    for i in range(n):
+        ph += 2*math.pi*(f1 + (f2-f1)*i/n)/44100
+        out.append(int(32000*vol*math.sin(ph)*(1 - i/n)))
+    return out
+
+snd = lambda a: pygame.mixer.Sound(buffer=a.tobytes())
+JUMP, COIN, HIT, MOVE = snd(tone(300, 800, .18)), snd(tone(1200, 1700, .12, .2)), snd(tone(200, 40, .4, .6)), snd(tone(500, 300, .07, .15))
+song = array("h")
+for i, n in enumerate((0, 7, 12, 7, 3, 10, 15, 10, 5, 12, 17, 12, -2, 5, 10, 5)):
+    f = 220*2**(n/12)
+    lead, bass = tone(f, f, .15, .12), tone(f/4, f/4, .15, .18 if i % 2 == 0 else .08)
+    song.extend(array("h", (a+b for a, b in zip(lead, bass))))
+snd(song).play(-1)
+
+COLORS = [(1, .25, .45), (.2, .75, 1), (1, .8, .15), (.35, 1, .45)]
+players = {}
 
 class Player:
     def __init__(self, color):
-        self.color, self.last = color, None
-        self.seen = time.time()
+        self.color, self.last, self.seen = color, None, time.time()
         self.reset()
 
     def reset(self):
-        self.lane, self.x, self.y, self.vy = 0, 0.0, 0.0, 0.0
-        self.hp, self.score, self.dist, self.safe = 3, 0, 0.0, 0.0
-        self.objs, self.shots, self.next, self.cool = [], [], 1.0, 0.0
+        self.lane, self.x, self.y, self.vy, self.buffer = 0, 0.0, 0.0, 0.0, 0.0
+        self.hp, self.score, self.dist, self.safe, self.next = 3, 0, 0.0, 0.0, 1.0
+        self.objs = []
 
-    def press(self, left, right, jump, fire):
+    def press(self, left, right, jump):
         if self.hp <= 0:
             if jump:
                 self.reset()
             return
-        self.lane = max(-1, min(1, self.lane + right - left))
-        if jump and self.y == 0:
-            self.vy = 9.0
-        if fire and time.time() > self.cool:
-            self.cool = time.time() + 0.3
-            self.shots.append([self.lane, 0.5])
-
-    def hurt(self):
-        if time.time() > self.safe:
-            self.hp -= 1
-            self.safe = time.time() + 1.5
+        if left or right:
+            self.lane = max(-1, min(1, self.lane + right - left))
+            MOVE.play()
+        if jump:
+            self.buffer = 0.3
 
     def update(self, dt):
         if self.hp <= 0:
             return
-        speed = min(34, 16 + self.dist/120)
+        speed = min(36, 18 + self.dist/100)
         self.dist += speed*dt
-        self.x += (self.lane - self.x)*min(1, dt*14)
-        self.vy -= 26*dt
+        self.x += (self.lane*1.6 - self.x)*min(1, dt*22)
+        if self.buffer > 0 and self.y <= 0.15:
+            self.vy, self.buffer = 10.5, 0
+            JUMP.play()
+        self.buffer -= dt
+        self.vy -= 32*dt
         self.y = max(0, self.y + self.vy*dt)
         if self.y == 0:
-            self.vy = 0
+            self.vy = max(0, self.vy)
         self.next -= dt
         if self.next <= 0:
-            self.next = max(0.55, 1.1 - self.dist/3000)
+            self.next = max(0.6, 1.1 - self.dist/3000)
             kind = random.choices(["barrier", "train", "coin", "enemy"], [3, 2, 3, 2])[0]
-            self.objs.append([kind, random.choice((-1, 0, 1)), FAR])
-        for s in self.shots[:]:
-            s[1] += 60*dt
-            for o in self.objs:
-                if o[0] == "enemy" and o[1] == s[0] and abs(o[2]-s[1]) < 2.5:
-                    self.objs.remove(o)
-                    self.shots.remove(s)
-                    self.score += 50
-                    break
-            else:
-                if s[1] > FAR:
-                    self.shots.remove(s)
+            lane = random.choice((-1.6, 0, 1.6))
+            for i in range(4 if kind == "coin" else 1):
+                self.objs.append([kind, lane, 75 + i*2])
         for o in self.objs[:]:
-            kind, lane, old = o
-            o[2] -= (speed + (8 if kind == "enemy" else 0))*dt
-            if old > 0 >= o[2] - 0.5 and abs(lane - self.x) < 0.5:
+            kind, x, old = o
+            o[2] -= (speed + (7 if kind == "enemy" else 0))*dt
+            depth = 6 if kind == "train" else 0.6
+            if o[2] < 0.6 and o[2] + depth > 0 and abs(x - self.x) < 0.9:
                 if kind == "coin":
                     self.score += 10
-                    self.objs.remove(o)
+                    COIN.play()
+                elif kind == "barrier" and self.y > 0.8:
                     continue
-                if not (kind == "barrier" and self.y > 0.9):
-                    self.hurt()
-                    self.objs.remove(o)
+                elif kind == "enemy" and self.y > 0.8 and self.vy < 0:
+                    self.score += 50
+                    self.vy = 8
+                    COIN.play()
+                elif time.time() > self.safe:
+                    self.hp -= 1
+                    self.safe = time.time() + 1.5
+                    HIT.play()
+                else:
                     continue
-            if o[2] < -5:
+                self.objs.remove(o)
+            elif o[2] < -10:
                 self.objs.remove(o)
 
-def draw(p, v):
-    w = v.get_width()
-    lw = min(w*0.29, 210)
-
-    def pt(x, y, z):
-        s = CAM/(CAM + max(z, -4))
-        return (w/2 + x*lw*s, HOR + (GROUND - HOR - y*110)*s)
-
-    def quad(col, *pts):
-        pygame.draw.polygon(v, col, [pt(*q) for q in pts])
-
-    def box(x, z, wide, high, deep, col, base=0):
-        a, b, top = x-wide/2, x+wide/2, base+high
-        side = a if x > 0 else b
-        dark = [c*0.6 for c in col]
-        quad(dark, (side, base, z), (side, top, z), (side, top, z+deep), (side, base, z+deep))
-        quad([min(255, c*1.25) for c in col], (a, top, z), (b, top, z), (b, top, z+deep), (a, top, z+deep))
-        quad(col, (a, base, z), (b, base, z), (b, top, z), (a, top, z))
-
-    for i in range(10):
-        v.fill((60+i*18, 140+i*10, 235), (0, i*HOR//10, w, HOR//10+1))
-    pygame.draw.circle(v, (255, 240, 170), (w*0.8, 110), 34)
-    v.fill((95, 170, 90), (0, HOR, w, H-HOR))
-    quad((125, 108, 96), (-1.6, 0, -4), (1.6, 0, -4), (1.6, 0, FAR), (-1.6, 0, FAR))
-    off = p.dist % 3
-    for i in range(22, -1, -1):
-        z = i*3 - off
-        for lane in (-1, 0, 1):
-            quad((85, 62, 48), (lane-0.4, 0, z), (lane+0.4, 0, z), (lane+0.4, 0, z+1), (lane-0.4, 0, z+1))
-    for lane in (-1, 0, 1):
-        for r in (-0.28, 0.28):
-            pygame.draw.line(v, (210, 215, 225), pt(lane+r, 0, -3), pt(lane+r, 0, FAR), 3)
-    off = p.dist % 12
-    for i in range(6, -1, -1):
-        z, n = i*12 - off, i + int(p.dist//12)
-        for side in (-3.0, 3.0):
-            col = ((230, 130, 100), (240, 200, 110), (150, 140, 220), (110, 190, 200))[(n + int(side)) % 4]
-            box(side, z, 1.8, 2.2 + (n*7 % 4)*0.6, 8, col)
-    for kind, lane, z in sorted(p.objs, key=lambda o: -o[2]):
-        if z < -3:
-            continue
-        s = CAM/(CAM + z)
+def scene(p, i, n):
+    w = W//n
+    ctx.viewport = ctx.scissor = (i*w, 0, w, H)
+    ctx.enable(moderngl.DEPTH_TEST)
+    ctx.disable(moderngl.BLEND)
+    ctx.clear(0.09, 0.04, 0.22, viewport=ctx.viewport)
+    shake = 0.12 if p.safe - time.time() > 1.2 else 0
+    prog["cam"].value = (p.x*0.45 + random.uniform(-shake, shake), 4.2 + p.y*0.25, -7.0)
+    prog["aspect"].value = w/H
+    t = time.time()
+    draw(BALL, 14, 13, 80, 12, 12, 1, (1, .45, .55), 1)
+    draw(CUBE, 0, -0.6, 40, 5.4, 1, 110, (.13, .12, .22))
+    for x in (-2.5, -.8, .8, 2.5):
+        draw(CUBE, x, -0.08, 40, .07, .05, 110, p.color, 1)
+    for k in range(30):
+        z = k*3 - p.dist % 3 - 6
+        for x in (-1.6, 0, 1.6):
+            draw(CUBE, x, -0.09, z, 1.1, .04, .5, (.25, .22, .4))
+    base = int(p.dist//9)
+    for k in range(11):
+        z, m = k*9 - p.dist % 9, k + base
+        for side in (-1, 1):
+            h = 4 + (m*7 + side*3) % 7
+            neon = COLORS[(m + side) % 4]
+            draw(CUBE, side*6, h/2 - 1, z, 3.4, h, 6, (.12, .1, .3))
+            for yy in range(1, h - 1, 2):
+                draw(CUBE, side*4.27, yy, z, .08, .35, 4.5, neon, 1)
+        if m % 4 == 0:
+            draw(CUBE, 0, 6, z, 8.6, .18, .18, p.color, 1)
+    for kind, x, z in p.objs:
         if kind == "train":
-            box(lane, z, 0.85, 2.0, 4, (200, 60, 70))
-            box(lane, z-0.05, 0.6, 0.6, 0.01, (170, 225, 255), 1.1)
+            draw(CUBE, x, 1.3, z+3, 1.4, 2.4, 6, (.85, .15, .35))
+            draw(CUBE, x, 1.8, z-.02, 1.1, .7, .05, (.5, .95, 1), 1)
+            for s in (-.45, .45):
+                draw(BALL, x+s, .5, z, .25, .25, .15, (1, .95, .6), 1)
         elif kind == "barrier":
-            box(lane-0.35, z, 0.1, 0.5, 0.2, (90, 90, 100))
-            box(lane+0.35, z, 0.1, 0.5, 0.2, (90, 90, 100))
-            box(lane, z, 0.85, 0.3, 0.2, (255, 170, 30), 0.45)
+            draw(CUBE, x, .65, z, 1.35, .35, .25, (1, .65, .05), .6)
+            for s in (-.6, .6):
+                draw(CUBE, x+s, .35, z, .14, .7, .2, (.7, .7, .8))
         elif kind == "coin":
-            c = pt(lane, 0.6, z)
-            rw = 22*s*(0.3 + 0.7*abs(math.sin(time.time()*5 + z*0.2)))
-            pygame.draw.ellipse(v, (255, 210, 30), (c[0]-rw, c[1]-22*s, rw*2, 44*s))
+            draw(BALL, x, .8, z, .6, .6, .14, (1, .85, .1), .5, t*6)
         else:
-            c = pt(lane, 0.9 + math.sin(time.time()*6)*0.15, z)
-            pygame.draw.circle(v, (110, 40, 160), c, 60*s)
-            for d in (-22, 22):
-                pygame.draw.circle(v, (255, 255, 255), (c[0]+d*s, c[1]-10*s), 15*s)
-                pygame.draw.circle(v, (220, 0, 0), (c[0]+d*s, c[1]-8*s), 7*s)
-                pygame.draw.polygon(v, (80, 20, 120), [(c[0]+d*s, c[1]-48*s), (c[0]+d*2.6*s, c[1]-90*s), (c[0]+d*2*s, c[1]-30*s)])
-    for lane, z in p.shots:
-        c = pt(lane, 0.8, z)
-        s = CAM/(CAM + z)
-        pygame.draw.circle(v, p.color, c, 18*s + 2)
-        pygame.draw.circle(v, (255, 255, 255), c, 9*s + 1)
-    gx, gy = pt(p.x, 0, 0)
-    pygame.draw.ellipse(v, (60, 50, 45), (gx-38, gy-10, 76, 20))
-    if time.time() > p.safe or int(time.time()*10) % 2:
-        x, y = pt(p.x, p.y, 0)
-        run = math.sin(p.dist*1.6)*16 if p.y == 0 else 14
-        for side, k in ((-1, run), (1, -run)):
-            pygame.draw.line(v, (40, 50, 90), (x+side*12, y-50), (x+side*18, y-8-max(0, k)), 15)
-            pygame.draw.line(v, (240, 190, 150), (x+side*22, y-92), (x+side*40, y-60+k), 11)
-        pygame.draw.rect(v, p.color, (x-26, y-104, 52, 60), border_radius=16)
-        pygame.draw.rect(v, [c*0.6 for c in p.color], (x-16, y-94, 32, 36), border_radius=10)
-        pygame.draw.circle(v, (240, 190, 150), (x, y-124), 21)
-        pygame.draw.circle(v, (50, 30, 25), (x, y-129), 20)
-        pygame.draw.rect(v, p.color, (x-22, y-148, 44, 14), border_radius=7)
-    pygame.draw.rect(v, p.color, (0, 0, w, H), 5)
-    text(v, f"امتیاز {p.score + int(p.dist)}", F, (w/2, 34))
-    for i in range(p.hp):
-        pygame.draw.circle(v, p.color, (w/2 - 30 + i*30, 68), 10)
-    if p.hp <= 0:
-        text(v, "باختی!", BIG, (w/2, H/2 - 25))
-        text(v, "پرش = شروع دوباره", F, (w/2, H/2 + 25))
+            y = .75 + math.sin(t*8)*.12
+            draw(BALL, x, y, z, 1.1, 1.0, 1.0, (.55, .15, .8))
+            for s in (-.22, .22):
+                draw(BALL, x+s, y+.1, z-.48, .22, .22, .12, (1, .1, .1), 1)
+            draw(CUBE, x, y+.55, z, 1.8, .07, .25, (.8, .8, .9), 0, t*25)
+    draw(CUBE, p.x, -.04, 0, .9, .03, .7, (.03, .02, .08))
+    if t > p.safe or int(t*12) % 2:
+        x, y = p.x, p.y
+        swing = math.sin(p.dist*1.7)*.35 if y == 0 else .3
+        for s, k in ((-1, swing), (1, -swing)):
+            draw(CUBE, x+s*.18, y+.3, k, .22, .6, .25, (.15, .2, .45))
+            draw(CUBE, x+s*.18, y+.05, k+.08, .26, .14, .4, (1, 1, 1))
+            draw(BALL, x+s*.48, y+.95, -k, .2, .55, .25, (.95, .72, .55))
+        draw(BALL, x, y+1.0, 0, .8, .95, .55, p.color)
+        draw(CUBE, x, y+1.05, -.33, .42, .5, .2, (.15, .1, .3))
+        draw(BALL, x, y+1.67, 0, .52, .52, .52, (.95, .72, .55))
+        draw(BALL, x, y+1.78, -.04, .58, .4, .58, p.color)
+    cx = i*w + w/2
+    text(f"امتیاز {p.score + int(p.dist)}", cx, 20)
+    text("♥ "*p.hp if p.hp > 0 else "باختی! برای شروع دوباره بپر", cx, 30 + font.get_height())
 
 def network():
     while True:
@@ -186,7 +253,7 @@ def network():
             return
         except (OSError, ValueError):
             continue
-        if len(counts) != 4:
+        if len(counts) != 3:
             continue
         p = players.get(addr[0])
         if not p:
@@ -203,21 +270,24 @@ def network():
 
 running = True
 while running:
-    dt = min(clock.tick(60)/1000, 0.05)
+    dt = min(clock.tick(120)/1000, 0.05)
     for e in pygame.event.get():
         if e.type == pygame.QUIT or (e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE):
             running = False
     network()
     for ip in [ip for ip, p in players.items() if time.time() - p.seen > 5]:
         del players[ip]
-    screen.fill((20, 24, 55))
+    ctx.viewport, ctx.scissor = (0, 0, W, H), None
+    ctx.clear(0.09, 0.04, 0.22)
     for i, p in enumerate(players.values()):
         p.update(dt)
-        width = W//len(players)
-        draw(p, screen.subsurface((i*width, 0, width, H)))
+        scene(p, i, len(players))
+    for i in range(1, len(players)):
+        x = i*(W//len(players))
+        ctx.clear(1, 1, 1, viewport=(x-2, 0, 4, H))
     if not players:
-        text(screen, "دونده‌ی قهرمان", BIG, (W/2, H/2 - 50))
-        text(screen, "گوشی را به هات‌اسپات وصل کنید و دسته را باز کنید", F, (W/2, H/2 + 10))
-        text(screen, "192.168.137.1", F, (W/2, H/2 + 55))
+        text("دونده‌ی قهرمان", W/2, H*0.35)
+        text("گوشی را به هات‌اسپات وصل کنید و دسته را باز کنید", W/2, H*0.47)
+        text("192.168.137.1", W/2, H*0.57)
     pygame.display.flip()
 pygame.quit()
